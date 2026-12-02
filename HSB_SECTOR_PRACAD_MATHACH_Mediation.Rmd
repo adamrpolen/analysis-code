@@ -5,7 +5,7 @@ output:
     toc: true
     toc_depth: 2
 ---
-
+# This is a test to get me to understand GITHUB.
 # Research question and variables
 
 This analysis examines whether the association between school sector and student
