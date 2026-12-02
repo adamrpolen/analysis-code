@@ -1,0 +1,264 @@
+---
+title: "HSB Mediation Analysis: SECTOR, PRACAD, and MATHACH"
+output:
+  word_document:
+    toc: true
+    toc_depth: 2
+---
+
+# Research question and variables
+
+This analysis examines whether the association between school sector and student
+math achievement is mediated by the proportion of students in the academic track.
+
+- **Independent variable:** `SECTOR` (1 = Catholic, 0 = public)
+- **Dependent variable:** `MATHACH` (student math achievement)
+- **Mediator:** `PRACAD` (school-level proportion of students in the academic track)
+- **School identifier:** `SCHOOL`
+
+The HSB workbook contains student-level records nested within schools. `SECTOR`
+and `PRACAD` are school-level variables repeated on each student's record.
+`MATHACH` is measured for each student. The workbook has no separate student ID
+column, so the analysis does not require one.
+
+# 1. Load packages and import the HSB data
+
+Place `HSB.xlsx` in your RStudio working directory (or change the path below to
+the workbook's location).
+
+```{r setup}
+# Install any missing packages once, if needed:
+# install.packages(c("readxl", "dplyr", "lme4", "lmerTest"))
+
+library(readxl)
+library(dplyr)
+library(lme4)
+library(lmerTest)
+
+HSB <- readxl::read_excel("HSB.xlsx")
+
+# Check that the expected variables are present.
+required_variables <- c("SCHOOL", "SECTOR", "MATHACH", "PRACAD")
+stopifnot(all(required_variables %in% names(HSB)))
+
+# Keep the variables needed for this mediation analysis.
+mediation_students <- HSB |>
+  dplyr::transmute(
+    SchoolID = factor(SCHOOL),
+    SECTOR = as.numeric(SECTOR),
+    MATHACH = as.numeric(MATHACH),
+    PRACAD = as.numeric(PRACAD)
+  ) |>
+  dplyr::filter(
+    complete.cases(SchoolID, SECTOR, MATHACH, PRACAD)
+  ) |>
+  dplyr::mutate(SchoolID = droplevels(SchoolID))
+
+# Confirm the data structure and sample size.
+print(c(
+  Students = nrow(mediation_students),
+  Schools = dplyr::n_distinct(mediation_students$SchoolID)
+))
+
+summary(mediation_students)
+```
+
+# 2. Verify the school-level variables
+
+`SECTOR` and `PRACAD` should each have one value per school. This check verifies
+that assumption before estimating the mediation paths.
+
+```{r verify-school-level}
+school_level_check <- mediation_students |>
+  dplyr::group_by(SchoolID) |>
+  dplyr::summarise(
+    n_sector = dplyr::n_distinct(SECTOR),
+    n_pracad = dplyr::n_distinct(PRACAD),
+    .groups = "drop"
+  )
+
+stopifnot(
+  all(mediation_students$SECTOR %in% c(0, 1)),
+  all(school_level_check$n_sector == 1),
+  all(school_level_check$n_pracad == 1)
+)
+
+# Create one row per school for the school-level a path.
+mediation_schools <- mediation_students |>
+  dplyr::distinct(SchoolID, SECTOR, PRACAD)
+
+print(school_level_check)
+print(c(
+  Students = nrow(mediation_students),
+  Schools = nrow(mediation_schools),
+  Public_schools = sum(mediation_schools$SECTOR == 0),
+  Catholic_schools = sum(mediation_schools$SECTOR == 1)
+))
+```
+
+# 3. Center the mediator
+
+Keep `SECTOR` coded 0 = public and 1 = Catholic. This makes its coefficient the
+Catholic-versus-public contrast.
+
+Grand-mean center `PRACAD` across schools. The mean is calculated using one
+record per school so that schools, rather than students, receive equal weight
+when calculating the grand mean.
+
+```{r center-mediator}
+mediation_pracad_mean <- mean(mediation_schools$PRACAD, na.rm = TRUE)
+
+mediation_students <- mediation_students |>
+  dplyr::mutate(PRACAD_c = PRACAD - mediation_pracad_mean)
+
+mediation_schools <- mediation_schools |>
+  dplyr::mutate(PRACAD_c = PRACAD - mediation_pracad_mean)
+
+mediation_pracad_mean
+```
+
+# 4. Step 1: Estimate the total effect (c path)
+
+This model estimates the association between school sector and student math
+achievement, accounting for students being clustered within schools.
+
+```{r total-effect}
+total_sector_model <- lmerTest::lmer(
+  MATHACH ~ SECTOR + (1 | SchoolID),
+  data = mediation_students,
+  REML = FALSE
+)
+
+summary(total_sector_model)
+```
+
+The `SECTOR` coefficient estimates path **c**. A positive coefficient indicates
+higher predicted math achievement among students in Catholic schools than among
+students in public schools.
+
+# 5. Step 2: Estimate the SECTOR-to-PRACAD path (a path)
+
+Because `SECTOR` and `PRACAD` are school-level variables, estimate this path
+using one record per school. Each school contributes one observation.
+
+```{r a-path}
+sector_to_pracad_model <- lm(
+  PRACAD ~ SECTOR,
+  data = mediation_schools
+)
+
+summary(sector_to_pracad_model)
+```
+
+The `SECTOR` coefficient estimates path **a**: the difference in the proportion
+of students in the academic track between Catholic and public schools.
+
+# 6. Step 3: Estimate the mediator and direct effect (b and c-prime paths)
+
+This model predicts student math achievement from school sector and the
+school-level mediator. The school random intercept accounts for students
+clustered within schools.
+
+```{r b-and-direct-effect}
+mediator_adjusted_model <- lmerTest::lmer(
+  MATHACH ~ SECTOR + PRACAD_c + (1 | SchoolID),
+  data = mediation_students,
+  REML = FALSE
+)
+
+summary(mediator_adjusted_model)
+lme4::isSingular(mediator_adjusted_model)
+```
+
+The `PRACAD_c` coefficient estimates path **b**. The `SECTOR` coefficient
+estimates the direct effect, **c-prime**, controlling for `PRACAD`.
+
+# 7. Compile the path estimates
+
+```{r path-estimates}
+path_estimate <- function(fitted_model, term) {
+  result <- coef(summary(fitted_model))[term, ]
+
+  c(
+    B = unname(result["Estimate"]),
+    SE = unname(result["Std. Error"]),
+    t = if ("t value" %in% names(result)) {
+      unname(result["t value"])
+    } else {
+      NA_real_
+    },
+    p = if ("Pr(>|t|)" %in% names(result)) {
+      unname(result["Pr(>|t|)"])
+    } else {
+      NA_real_
+    }
+  )
+}
+
+mediation_paths <- rbind(
+  a_SECTOR_to_PRACAD = path_estimate(sector_to_pracad_model, "SECTOR"),
+  b_PRACAD_to_MATHACH = path_estimate(mediator_adjusted_model, "PRACAD_c"),
+  c_total = path_estimate(total_sector_model, "SECTOR"),
+  c_prime = path_estimate(mediator_adjusted_model, "SECTOR")
+)
+
+print(mediation_paths, digits = 4)
+```
+
+# 8. Calculate the indirect effect
+
+The indirect effect through `PRACAD` is the product of paths **a** and **b**.
+
+The following uses the Sobel normal-approximation standard error, consistent
+with the approach in the original analysis.
+
+```{r indirect-effect}
+a <- mediation_paths["a_SECTOR_to_PRACAD", "B"]
+b <- mediation_paths["b_PRACAD_to_MATHACH", "B"]
+SE_a <- mediation_paths["a_SECTOR_to_PRACAD", "SE"]
+SE_b <- mediation_paths["b_PRACAD_to_MATHACH", "SE"]
+
+indirect_effect <- unname(a * b)
+indirect_SE <- sqrt(b^2 * SE_a^2 + a^2 * SE_b^2)
+indirect_z <- indirect_effect / indirect_SE
+indirect_p <- 2 * pnorm(abs(indirect_z), lower.tail = FALSE)
+
+indirect_results <- c(
+  Indirect_effect = indirect_effect,
+  Sobel_SE = indirect_SE,
+  z = indirect_z,
+  p = indirect_p,
+  CI_lower = indirect_effect - 1.96 * indirect_SE,
+  CI_upper = indirect_effect + 1.96 * indirect_SE
+)
+
+print(indirect_results, digits = 4)
+```
+
+# 9. Compare the total and direct effects
+
+```{r compare-effects}
+effect_comparison <- c(
+  c_total = mediation_paths["c_total", "B"],
+  c_prime = mediation_paths["c_prime", "B"],
+  Difference_c_minus_c_prime =
+    mediation_paths["c_total", "B"] - mediation_paths["c_prime", "B"],
+  Indirect_effect = indirect_results["Indirect_effect"]
+)
+
+print(effect_comparison, digits = 4)
+```
+
+The difference between the total and direct effects is not guaranteed to equal
+the product of paths **a** and **b** exactly, particularly because the total and
+mediator-adjusted effects are estimated using multilevel models while the
+school-level a path is estimated using a school-level linear regression.
+
+The Sobel test is a normal-approximation test. A bootstrap confidence interval
+that resamples schools may be preferable when stronger inference about the
+indirect effect is required.
+
+# 10. Render the analysis to Word
+
+Save this `.Rmd` file in the same folder as `HSB.xlsx`, set that folder as the
+RStudio working directory, and then knit the document to Word.
